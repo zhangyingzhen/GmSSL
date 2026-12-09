@@ -1,10 +1,10 @@
-# GmSSL Cortex-M4 固件验签
+# GmSSL Cortex-M4 固件验签与 SM4
 
 这是从 GmSSL **3.3.0-dev.1183** 提取通用 C 源码的自行移植，目标为 STM32F4 / Cortex-M4 裸机、Thumb-2。fork 的 `cortex-m` 起始提交与 `upstream/master` 的源码基线均为 `24ae482701a7b124826c382fffc55c19f76d475d`。移植集中在本目录，测试可以从基线重新取得原版查表实现。[fork](https://github.com/zhangyingzhen/GmSSL/tree/cortex-m) · [GmSSL 上游基线](https://github.com/guanzhi/GmSSL/tree/24ae482701a7b124826c382fffc55c19f76d475d)
 
 ## 接入 Bootloader
 
-1. 编译 `src/` 下的四个 C 文件，将本目录的 `include/` 加入头文件搜索路径。使用 STM32 工程现有的 `memcpy` 和 `memset`，或在独立裸机工程使用 `example/memory.c` 的字节循环实现。
+1. 固件验签编译 `src/sm3.c`、`src/sm2_z256.c`、`src/sm2_sign.c`、`src/firmware_verify.c`，将本目录的 `include/` 加入头文件搜索路径。使用 STM32 工程现有的 `memcpy` 和 `memset`，或在独立裸机工程使用 `example/memory.c` 的字节循环实现。
 2. 从可信配置读取各仪器自己的 SM2 ID 原始字节和长度，并在签名端设置相同的 ID。接口允许显式传入空 ID，要求 ID 指针有效，长度上限为 8191 字节，对应 16 位 `ENTLA` 的可表示范围。字符串 ID 的长度不计结尾的 NUL。
 3. Bootloader 校验 App 在 Flash 中的起始地址和长度，确保验签期间 App 与验签参数保持稳定，然后传入期望的 `SM3(App)`、可信公钥、仪器 ID 和签名。公钥使用大端 64 字节 `X || Y`，签名使用大端 64 字节 `r || s`。调用方负责检查外部输入的长度和格式。
 
@@ -24,6 +24,20 @@ openssl dgst -sm3 -binary -out App.sm3 App.bin
 
 `gmssl_sm2_verify` 可单独验证任意消息，沿用同一套 ID、原始公钥与签名接口。独立计算 App 摘要时，可对每段 Flash 内容调用 `sm3_update`，前后分别调用 `sm3_init` 和 `sm3_finish`，输出 32 字节。固件入口直接读取连续 Flash 区间，两遍读取均使用常量大小的工作空间。
 
+## 接入 SM4
+
+编译 `src/sm4.c` 和 `src/sm4_ctr.c`，包含 `<gmssl/sm4.h>`。密钥和分组均为 16 字节，调用方提供密钥和工作缓冲区，算法全程使用软件实现。
+
+| 接口 | 用法 |
+| --- | --- |
+| `sm4_set_encrypt_key` / `sm4_set_decrypt_key` | 将 16 字节密钥扩展为加密或解密轮密钥。 |
+| `sm4_encrypt` / `sm4_encrypt_blocks` | 仅处理完整的 16 字节分组。使用正序轮密钥加密，使用逆序轮密钥解密。 |
+| `sm4_cbc_encrypt_blocks` / `sm4_cbc_decrypt_blocks` | 无填充 CBC。加密每条新消息时使用调用方提供的不可预测 IV。每次调用会把最后一个密文块写回 IV，以便后续续接。 |
+| `sm4_ctr_encrypt` | 支持任意长度。加解密都用正序轮密钥和相同的初始计数器。计数器按 128 位大端整数递增，尾段会消耗一个完整计数器分组。 |
+| `sm4_ctr_encrypt_init/update/finish` | 接收任意长度的分片，`update` 输出完整分组，`finish` 输出尾段。输入和输出缓冲区分开，容量与返回值约定见头文件。 |
+
+CBC 和 CTR 提供保密性，固件真实性仍由 SM2 验签确认。CTR 要求相同密钥下各条消息使用的计数区间互不重叠且不回绕。工作模式、IV 或计数器来源、密钥管理和消息格式由上层确定。现有 `gmssl_firmware_verify` 继续校验原始 App 字节。 [SM4 头文件](include/gmssl/sm4.h) [NIST SP 800-38A](https://csrc.nist.gov/pubs/sp/800/38/a/final)
+
 ## 源码与补丁
 
 | 文件 | 保留理由 |
@@ -33,13 +47,18 @@ openssl dgst -sm3 -binary -out App.sm3 App.bin
 | `src/sm2_z256.c` | 上游 SM2 通用 C 大整数、Montgomery 域和椭圆曲线运算，用于解析公钥、计算 `tP + sG` 及恢复仿射坐标。 |
 | `src/sm2_z256.h` | 提供上述两个 SM2 C 文件之间使用的内部类型和函数声明。 |
 | `include/gmssl/sm3.h` | 保留 `SM3_CTX`、摘要长度和流式接口。 |
-| `include/gmssl/endian.h` | 保留上游大端读写及 SM3 循环移位宏。 |
+| `include/gmssl/endian.h` | 保留上游大端读写和 SM3、SM4 使用的循环移位宏。 |
 | `src/firmware_verify.c` | 实现先验固件摘要、再验原始 App 签名的 Bootloader 入口。 |
 | `include/gmssl/cortex_m_verify.h` | 声明原始公钥、签名和设备 ID 的公开接口与参数约定。 |
+| `src/sm4.c` | 抽取上游小体积实现，保留密钥扩展、分组变换、CBC 和 128 位 CTR 分组处理。 |
+| `src/sm4_ctr.c` | 抽取上游 128 位 CTR 字节及流式接口，保留参数检查和返回值。 |
+| `include/gmssl/sm4.h` | 声明裸机 SM4 接口、轮密钥、流式上下文和缓冲区约定。 |
 
-`example/startup.S` 提供示例向量表、复位入口和数据段初始化，`example/stm32f4.ld` 为最小镜像划定 64 KiB Flash。`example/main.c` 从 Flash 中的公开向量执行验签，将返回状态写到 `boot_result`，0 表示成功。`example/memory.c` 是本移植提供的 freestanding 运行时，仅实现 `memcpy` 和 `memset`。构建使用显式文件列表，以 `-nostdlib` 跳过默认运行库，并用 `-lgcc` 提供编译器所需的辅助例程。目标镜像无需 libc、HAL、操作系统、文件 IO、socket、动态内存和随机数。签名、加解密、密钥生成、DER、X.509、TLS、SM4、SM9 和命令行程序均未纳入移植。
+`example/startup.S` 提供示例向量表、复位入口和数据段初始化，`example/stm32f4.ld` 为示例镜像划定 64 KiB Flash。`example/main.c` 从 Flash 中的公开向量执行验签，可在验签通过后执行 SM4 测试。启动代码将返回状态写到 `boot_result`，0 表示成功，1 表示验签失败，2 及以上表示 SM4 测试失败。`example/memory.c` 是本移植提供的 freestanding 运行时，仅实现 `memcpy` 和 `memset`。构建使用显式文件列表，以 `-nostdlib` 跳过默认运行库，并用 `-lgcc` 提供编译器所需的辅助例程。目标镜像无需 libc、HAL、操作系统、文件 IO、socket、动态内存和随机数。
 
 补丁保留 `1 <= r,s < n`、`t = (r+s) mod n != 0` 和最终 `r' == r` 检查，并要求 `tP+sG` 能取得仿射坐标。公钥解析复用上游坐标范围与曲线方程检查。ZA 使用上游曲线参数，按 `ENTLA || ID || a || b || xG || yG || xA || yA` 逐段输入 SM3。流式计算直接使用公钥经检查的大端坐标。SM3 的常量表和生成元都存放在只读区。标量预计算使用实际仿射结构体传递坐标，避开两个不同结构体类型间的指针转换。
+
+SM4 保留上游小体积路径的 32 轮变换、256 字节 S 盒及密钥扩展常量。表和常量位于只读区。S 盒输出先转为 `uint32_t` 再移位，确保最高字节置位时也按无符号运算。CBC 零分组加密保留原 IV，CTR 去掉宿主机日志。SM4 采用按输入状态查表的实现，侧信道防护和真机行为未验证。
 
 ### 去掉生成元预计算表的等价性
 
@@ -59,9 +78,10 @@ Apache-2.0 文本随本目录分发。移植源码保留原 GmSSL 作者版权�
 
 ```sh
 python cortex-m/build.py
+python cortex-m/build.py --with-sm4
 ```
 
-构建选项为 `-mcpu=cortex-m4 -mthumb -mfloat-abi=soft`、`-ffunction-sections -fdata-sections` 和链接选项 `--gc-sections`。构建目录 `build-cortex-m/{Os,O2}` 包含 ELF、BIN、HEX、MAP、节与符号大小、GCC 栈使用报告。最小镜像使用已提交的公开测试向量，后者由 OpenSSL 生成。两个镜像均以 Flash 地址 `0x08000000` 为起点。
+构建选项为 `-mcpu=cortex-m4 -mthumb -mfloat-abi=soft`、`-ffunction-sections -fdata-sections` 和链接选项 `--gc-sections`。默认构建在 `build-cortex-m/{Os,O2}` 生成最小验签镜像。加 `--with-sm4` 还会在 `build-cortex-m/sm4/{Os,O2}` 生成同时执行 SM2、SM3 和 SM4 的 `verify-sm4` 镜像。构建产物包括 ELF、BIN、HEX、MAP、节与符号大小、GCC 栈使用报告。示例使用已提交的公开测试向量，所有镜像均以 Flash 地址 `0x08000000` 为起点。
 
 测试需要 Git、OpenSSL 3 和 Unicorn。测试脚本初次使用时可安装固定版本的模拟器。
 
@@ -72,6 +92,8 @@ python cortex-m/tests/run.py
 
 若 OpenSSL 不在 PATH，使用 `--openssl` 传入其可执行文件路径。脚本在主机生成 SM2 测试密钥，以显式 `distid:1234567812345678`、另一组含二进制字节的仪器 ID 和显式空 ID 分别签名，用 OpenSSL 先验签，再将公开向量交给交叉编译的测试镜像。也可加 `--fixed` 重跑仓库中的公开向量。原版参考镜像用同一交叉工具链编译固定提交中的原始算法源文件，启用 `ENABLE_SMALL_FOOTPRINT` 并关闭日志。参考镜像使用独立的大 Flash 区域容纳原表。
 
+SM4 测试执行标准单分组向量、多分组处理，以及与 OpenSSL 生成的 CBC 和 CTR 密文逐字节对比。覆盖原地解密、CBC 跨调用续接和空输入、CTR 128 位计数进位与 49 字节尾段、CTR 流式分片和错误参数。 [SM4 测试程序](tests/sm4_selftest.c)
+
 ## 验证结果
 
 工具链为 **GNU Tools for STM32 14.3.rel1.20251027-0700 / arm-none-eabi-gcc 14.3.1**，签名端为 **OpenSSL 3.5.6**，运行端为 **Unicorn 2.1.4 Cortex-M4**。两档最小镜像都从复位入口运行至 `boot_result = 0`。
@@ -80,6 +102,13 @@ python cortex-m/tests/run.py
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `-Os` | 6,648 | 1,172 | 0 | 4 | **7,820** |
 | `-O2` | 9,456 | 1,172 | 0 | 4 | **10,628** |
+
+两档组合镜像均通过 SM4 测试，链接包含 11 个公开 SM4 函数。以下数值包括 SM4 测试代码和公开向量。组合镜像的 GCC 静态栈估算和模拟器栈水位与下文最小验签镜像的对应数据一致。
+
+| 组合镜像优化 | `.text`（B，含向量表） | `.rodata`（B） | `.data`（B） | `.bss`（B） | BIN（B） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `-Os` | 8,696 | 1,812 | 0 | 4 | **10,508** |
+| `-O2` | 11,732 | 1,820 | 0 | 4 | **13,556** |
 
 每档 ELF 的 10 个最大定长符号如下，大小取自 `arm-none-eabi-nm -S --size-sort`。
 

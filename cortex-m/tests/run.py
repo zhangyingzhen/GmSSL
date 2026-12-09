@@ -18,11 +18,11 @@ import unicorn
 from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_MSP, UC_ARM_REG_PC, UC_CPU_ARM_CORTEX_M4
 
-from vectors import make_vectors
+from vectors import make_sm4_vectors, make_vectors
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build import (OPTIMIZATIONS, OUTPUT, PORT, PORT_SOURCES, ROOT, STARTUP,
-                   build, run, tool)
+                   build, build_sm4_example, run, tool)
 
 BASE = "24ae482701a7b124826c382fffc55c19f76d475d"
 REFERENCE_FILES = ("sm3.c", "sm2_z256.c", "sm2_z256_table.c", "sm2_sign.c")
@@ -178,6 +178,7 @@ def main():
     scalars = generate_scalars(test_out / "scalar_inputs.h")
     if not args.fixed:
         make_vectors(args.openssl, test_out / "test_vectors.h")
+        make_sm4_vectors(args.openssl, test_out / "sm4_vectors.h")
     fixtures = [PORT / "tests", test_out] if args.fixed else [test_out]
     print(f"Unicorn {unicorn.__version__}, Cortex-M4 Thumb-2, original GmSSL {BASE}",
           flush=True)
@@ -219,6 +220,16 @@ def main():
               f"all {len(scalars)} generator outputs match")
         print(f"-{optimization}: original generator table "
               f"{original.symbols['sm2_z256_pre_comp'][1]:,} B", flush=True)
+
+        # 组合镜像依次执行固件验签和 SM4 测试，通过同一个 boot_result 返回结果。
+        combined_elf = build_sm4_example(test_out / optimization / "sm4", optimization, fixtures)
+        combined = Image(combined_elf)
+        combined.start(combined.reset, combined.addr("boot_done"))
+        combined.check_result()
+        if run(tool("nm"), "-u", combined_elf).strip():
+            raise RuntimeError(f"Unresolved symbols in {combined_elf}")
+        print(f"-{optimization}: SM4 block, CBC and CTR checks PASS in combined image, "
+              f"BIN {combined_elf.with_suffix('.bin').stat().st_size:,} B", flush=True)
 
 
 if __name__ == "__main__":
